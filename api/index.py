@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hmac
 from html import escape as html_escape
 from http.cookies import SimpleCookie
+import http.client
 from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
@@ -18,6 +19,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -55,9 +58,28 @@ UPSTREAMS = [
 BOOTSTRAP_IPS = ["1.1.1.1", "8.8.8.8", "1.0.0.1"]
 
 
+_RULES_CACHE: tuple[float, dict] | None = None
+_DNS_CACHE: dict[tuple[str, int, int], tuple[float, bytes]] = {}
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE_MAX = 2000
+_DNS_CACHE_TTL = 120.0
+_UPSTREAM_HOSTS = [
+    ("cloudflare-dns.com", "/dns-query"),
+    ("dns.google", "/dns-query"),
+]
+_UPSTREAM_TLS = threading.local()
+
+
 def load_rules() -> dict:
+    global _RULES_CACHE
+    rules_path = DATA_DIR / "rules.json"
     try:
-        return json.loads((DATA_DIR / "rules.json").read_text(encoding="utf-8"))
+        mtime = rules_path.stat().st_mtime
+        if _RULES_CACHE is not None and _RULES_CACHE[0] == mtime:
+            return _RULES_CACHE[1]
+        data = json.loads(rules_path.read_text(encoding="utf-8"))
+        _RULES_CACHE = (mtime, data)
+        return data
     except Exception:
         return {
             "ttl": 300,
@@ -131,6 +153,46 @@ def _build_nodata(query: bytes, qend: int) -> bytes:
     return header + query[12:qend]
 
 
+def _forward_upstream_doh(packet: bytes) -> bytes:
+    """Chuyển tiếp DNS-over-HTTPS bằng kết nối HTTPS keep-alive để giảm độ trễ."""
+    conns: dict[str, http.client.HTTPSConnection] = getattr(_UPSTREAM_TLS, "conns", None)
+    if conns is None:
+        conns = {}
+        _UPSTREAM_TLS.conns = conns
+
+    last_err: Exception | None = None
+    headers = {
+        "Content-Type": "application/dns-message",
+        "Accept": "application/dns-message",
+        "User-Agent": "Locket-DNS-DoH/1.1",
+        "Connection": "keep-alive",
+    }
+    for host, path in _UPSTREAM_HOSTS:
+        for attempt in range(2):
+            conn = conns.get(host)
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, 443, timeout=3.5)
+                conns[host] = conn
+            try:
+                conn.request("POST", path, body=packet, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read(MAX_DNS_PACKET)
+                if resp.status == 200 and len(data) >= 12:
+                    return data
+                last_err = RuntimeError(f"{host} HTTP {resp.status}")
+                break
+            except Exception as exc:
+                last_err = exc
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(host, None)
+                if attempt == 1:
+                    break
+    raise RuntimeError(f"All upstreams failed: {last_err}")
+
+
 def resolve_dns(packet: bytes, rules: dict) -> bytes:
     qname, qtype, qclass, qend = _parse_dns_question(packet)
     ttl = int(rules.get("ttl", 300))
@@ -158,26 +220,23 @@ def resolve_dns(packet: bytes, rules: dict) -> bytes:
                     return _build_ip_answer(packet, qend, 28, "::", ttl)
                 return _build_nodata(packet, qend)
 
-    last_err: Exception | None = None
-    for upstream in UPSTREAMS:
-        try:
-            req = urllib.request.Request(
-                upstream,
-                data=packet,
-                headers={
-                    "Content-Type": "application/dns-message",
-                    "Accept": "application/dns-message",
-                    "User-Agent": "Locket-DNS-Vercel/1.0",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=4.5) as resp:
-                data = resp.read(MAX_DNS_PACKET)
-                if len(data) >= 12:
-                    return data
-        except Exception as exc:
-            last_err = exc
-    raise RuntimeError(f"All upstreams failed: {last_err}")
+    cache_key = (qname, qtype, qclass)
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return packet[:2] + cached[1][2:]
+
+    data = _forward_upstream_doh(packet)
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+            expired_keys = [k for k, (exp, _) in _DNS_CACHE.items() if exp <= now]
+            for k in expired_keys:
+                _DNS_CACHE.pop(k, None)
+            if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                _DNS_CACHE.pop(next(iter(_DNS_CACHE)), None)
+        _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL, data)
+    return data
 
 
 def _load_pem_source(env_name: str, file_path: Path) -> bytes:
@@ -321,7 +380,7 @@ def build_mobileconfig(host: str, token: str, mode: str, rules: dict, label: str
         </dict>
 """
 
-    on_demand_xml = ""
+    supplemental_xml = ""
     if mode == "split":
         domains = sorted({
             _normalize_domain(d).lstrip("*.")
@@ -330,27 +389,13 @@ def build_mobileconfig(host: str, token: str, mode: str, rules: dict, label: str
         })
         if domains:
             dom_xml = "\n".join(
-                f"                        <string>{html_escape(d, quote=True)}</string>" for d in domains
+                f"                    <string>{html_escape(d, quote=True)}</string>" for d in domains
             )
-            on_demand_xml = f"""
-            <key>OnDemandRules</key>
-            <array>
-                <dict>
-                    <key>Action</key>
-                    <string>EvaluateConnection</string>
-                    <key>ActionParameters</key>
-                    <array>
-                        <dict>
-                            <key>DomainAction</key>
-                            <string>ConnectIfNeeded</string>
-                            <key>Domains</key>
-                            <array>
+            supplemental_xml = f"""
+                <key>SupplementalMatchDomains</key>
+                <array>
 {dom_xml}
-                            </array>
-                        </dict>
-                    </array>
-                </dict>
-            </array>"""
+                </array>"""
 
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -368,8 +413,8 @@ def build_mobileconfig(host: str, token: str, mode: str, rules: dict, label: str
 {bootstrap_xml}
                 </array>
                 <key>ServerURL</key>
-                <string>{html_escape(doh_url, quote=True)}</string>
-            </dict>{on_demand_xml}
+                <string>{html_escape(doh_url, quote=True)}</string>{supplemental_xml}
+            </dict>
             <key>PayloadDescription</key>
             <string>Cấu hình DNS-over-HTTPS cá nhân bảo mật &amp; chặn quảng cáo trên iOS/iPadOS/macOS.</string>
             <key>PayloadDisplayName</key>
