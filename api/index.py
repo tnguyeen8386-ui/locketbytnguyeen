@@ -199,6 +199,38 @@ def _load_pem_source(env_name: str, file_path: Path) -> bytes:
     return b""
 
 
+def _pem_cert_to_der_b64_lines(pem_bytes: bytes) -> str:
+    """Chuyển chứng chỉ X.509 PEM thành chuỗi base64 DER (76 ký tự/dòng) để nhúng vào .mobileconfig."""
+    if not pem_bytes:
+        return ""
+    text = pem_bytes.decode("ascii", errors="ignore")
+    m = re.search(
+        r"-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----",
+        text,
+    )
+    if not m:
+        return ""
+    clean_b64 = re.sub(r"\s+", "", m.group(1))
+    try:
+        # Xác nhận hợp lệ base64 trước khi nhúng
+        raw_der = base64.b64decode(clean_b64, validate=True)
+        if not raw_der:
+            return ""
+    except Exception:
+        return ""
+    lines = [clean_b64[i : i + 76] for i in range(0, len(clean_b64), 76)]
+    return "\n".join(lines)
+
+
+def _load_root_ca_der_b64() -> str:
+    pem = _load_pem_source("ROOT_CA_CERT_PEM", DATA_DIR / "root-ca.crt")
+    return _pem_cert_to_der_b64_lines(pem)
+
+
+def has_root_ca() -> bool:
+    return bool(_load_root_ca_der_b64())
+
+
 def has_signing_certs() -> bool:
     certs_dir = Path(__file__).resolve().parent.parent / "certs"
     cert = _load_pem_source("SIGN_CERT_PEM", certs_dir / "sign.crt")
@@ -256,11 +288,38 @@ def build_mobileconfig(host: str, token: str, mode: str, rules: dict, label: str
 
     top_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{safe_host}:{mode}:{token}:top")).upper()
     dns_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{safe_host}:{mode}:{token}:dns")).upper()
+    ca_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{safe_host}:{mode}:{token}:rootca")).upper()
 
     display_name = "Locket DNS" + (f" - @{label.lstrip('@')}" if label else "")
     org_name = "tnguyeendepzaii cre:jayteam"
     profile_desc = "Xác nhận bởi tnguyeendepzaii cre:jayteam · Cấu hình DNS-over-HTTPS bảo mật & chặn quảng cáo."
     bootstrap_xml = "\n".join(f"                    <string>{ip}</string>" for ip in BOOTSTRAP_IPS)
+
+    root_ca_b64 = _load_root_ca_der_b64()
+    root_ca_xml = ""
+    if root_ca_b64:
+        ca_name = os.environ.get("ROOT_CA_NAME", "LocketGold Custom Root CA").strip() or "LocketGold Custom Root CA"
+        root_ca_xml = f"""        <dict>
+            <key>PayloadCertificateFileName</key>
+            <string>LocketGoldCustomRootCA.cer</string>
+            <key>PayloadContent</key>
+            <data>
+{root_ca_b64}
+            </data>
+            <key>PayloadDescription</key>
+            <string>Chứng chỉ gốc tin cậy cho cấu hình Locket DNS (bật trong Cài đặt chung → Giới thiệu → Cài đặt tin cậy chứng nhận).</string>
+            <key>PayloadDisplayName</key>
+            <string>{html_escape(ca_name, quote=True)}</string>
+            <key>PayloadIdentifier</key>
+            <string>local.locket.doh.rootca.{ca_uuid}</string>
+            <key>PayloadType</key>
+            <string>com.apple.security.root</string>
+            <key>PayloadUUID</key>
+            <string>{ca_uuid}</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+        </dict>
+"""
 
     on_demand_xml = ""
     if mode == "split":
@@ -299,7 +358,7 @@ def build_mobileconfig(host: str, token: str, mode: str, rules: dict, label: str
 <dict>
     <key>PayloadContent</key>
     <array>
-        <dict>
+{root_ca_xml}        <dict>
             <key>DNSSettings</key>
             <dict>
                 <key>DNSProtocol</key>
@@ -472,6 +531,7 @@ class handler(BaseHTTPRequestHandler):
                 "downloads": len(state.get("downloads", [])),
                 "persistent": has_persistent_kv(),
                 "signed": has_signing_certs(),
+                "root_ca": has_root_ca(),
             })
             return
 
@@ -486,6 +546,7 @@ class handler(BaseHTTPRequestHandler):
                 "downloads": state.get("downloads", []),
                 "persistent": has_persistent_kv(),
                 "signed": has_signing_certs(),
+                "root_ca": has_root_ca(),
             })
             return
 
