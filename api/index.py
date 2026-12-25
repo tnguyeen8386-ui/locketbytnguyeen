@@ -679,7 +679,7 @@ class handler(BaseHTTPRequestHandler):
 
             token = str(rec.get("token", ""))
             server = max(1, int(rec.get("server", 1)))
-            mode = "split" if rec.get("mode") == "split" else "full"
+            mode = "full" if rec.get("mode") == "full" else "split"
             self._reply_json(200, {
                 "ok": True,
                 "username": "@" + norm_user,
@@ -732,8 +732,8 @@ class handler(BaseHTTPRequestHandler):
                 self._reply(302, b"", "text/plain; charset=utf-8", extra_headers=redirect_headers)
                 return
 
-            mode = (qs.get("mode") or [rec.get("mode", "full")])[0]
-            mode = "split" if mode == "split" else "full"
+            mode = (qs.get("mode") or [rec.get("mode", "split")])[0]
+            mode = "full" if mode == "full" else "split"
             rules = load_rules()
             profile = build_mobileconfig(
                 self._request_host(),
@@ -817,7 +817,7 @@ class handler(BaseHTTPRequestHandler):
                     self._reply_json(409, {"ok": False, "message": f"Username @{username} đã tồn tại."})
                     return
                 max_dev = max(0, int(body.get("max_devices") or 1))
-                mode = "split" if body.get("mode") == "split" else "full"
+                mode = "full" if body.get("mode") == "full" else "split"
                 expire_days = max(0, int(body.get("expire_days") or 0))
                 expires_at = (datetime.now(timezone.utc) + timedelta(days=expire_days)).isoformat() if expire_days > 0 else ""
                 label = str(body.get("label") or "").strip() or ("@" + username)

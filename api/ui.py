@@ -1320,7 +1320,7 @@ document.getElementById('createForm').addEventListener('submit', async e => {
         custom_url: document.getElementById('newCustomUrl').value,
         label: document.getElementById('newLabel').value,
         max_devices: Number(document.getElementById('newMax').value || 1),
-        mode: 'full',
+        mode: 'split',
         expire_days: Number(document.getElementById('newExpire').value || 0),
     });
     if (status === 200 && data.ok) {

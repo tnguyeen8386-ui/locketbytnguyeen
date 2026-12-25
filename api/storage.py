@@ -194,7 +194,7 @@ def _load_seed_tokens() -> dict[str, dict]:
             rec.setdefault("download_count", 0)
             rec.setdefault("active", True)
             rec.setdefault("server", 1)
-            rec.setdefault("mode", "full")
+            rec.setdefault("mode", "split")
             rec.setdefault("max_devices", 1)
             rec.setdefault("expires_at", "")
             rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
